@@ -66,12 +66,20 @@ class DemoPickup(Node):
         P('tcp_offset', 0.12)                  # grasp point beyond end_effector_link (m)
         P('tolerance', 0.036)                  # capture tolerance (m), report 6.2
         P('status_file', '')
+        P('lead', 0.1)                         # s: place the target where the gripper
+                                               # will be this much later, to make up for
+                                               # Gazebo's delay in moving it
         g = lambda n: self.get_parameter(n).value
         self.name = g('target_name')
         self.c = np.array([float(g('center_x')), float(g('center_y'))])
         self.tcp = float(g('tcp_offset'))
         self.tol = float(g('tolerance'))
         self.status_file = g('status_file')
+        self.lead = float(g('lead'))
+        self.qd_now = np.zeros(6)
+        self.waiting = 0                # move requests not yet answered
+        self.rtts = []                  # how long Gazebo takes to answer (s)
+        self.t_report = time.monotonic()
 
         self.chain = None
         self.truth = []                 # (t, x, y, z) of the handle
@@ -135,6 +143,8 @@ class DemoPickup(Node):
             return
         t = Time.from_msg(msg.header.stamp).nanoseconds * 1e-9
         self.q_now = np.array([pos[j] for j in ARM_JOINTS])
+        vel = dict(zip(msg.name, msg.velocity)) if len(msg.velocity) == len(msg.name) else {}
+        self.qd_now = np.array([vel.get(j, 0.0) for j in ARM_JOINTS])
         self.joint_hist.append((t, self.q_now.copy()))
         while self.joint_hist and self.joint_hist[0][0] < t - 5.0:
             self.joint_hist.pop(0)
@@ -264,14 +274,18 @@ class DemoPickup(Node):
         self.write_status('CAPTURED')
 
     def carry(self):
-        # About 30 updates a second, one request at a time
-        if time.monotonic() - self.last_set < 0.033:
+        # Up to 50 updates a second. Requests are not held back waiting for
+        # the previous answer (that made the target lag), but at most 4 may
+        # be unanswered at once.
+        now = time.monotonic()
+        if self.waiting >= 4 and now - self.last_set > 0.5:
+            self.waiting = 0            # answers were lost: carry on
+        if now - self.last_set < 0.02 or self.waiting >= 4:
             return
-        if self.busy and time.monotonic() - self.last_set < 0.5:
-            return                      # previous move not answered yet (resend after 0.5 s)
         if not self.set_cli.service_is_ready():
             return
-        T = self.grip_pose(self.q_now) @ self.T_grip_cube
+        q = self.q_now + self.lead * self.qd_now    # where the arm will be shortly
+        T = self.grip_pose(q) @ self.T_grip_cube
         x, y, z, w = rot_to_quat(T[:3, :3])
         req = SetEntityState.Request()
         req.state.name = self.name
@@ -280,12 +294,19 @@ class DemoPickup(Node):
             map(float, T[:3, 3])
         req.state.pose.orientation.x, req.state.pose.orientation.y = float(x), float(y)
         req.state.pose.orientation.z, req.state.pose.orientation.w = float(z), float(w)
-        self.busy = True
-        self.last_set = time.monotonic()
-        self.set_cli.call_async(req).add_done_callback(self.on_set)
+        self.waiting += 1
+        self.last_set = now
+        self.set_cli.call_async(req).add_done_callback(
+            lambda fut, t0=now: self.on_set(t0))
+        if now - self.t_report > 3.0 and self.rtts:
+            self.get_logger().info(
+                f'Carrying: Gazebo answers in {1000 * np.mean(self.rtts):.0f} ms on average, '
+                f'{len(self.rtts) / (now - self.t_report):.0f} moves per second')
+            self.rtts, self.t_report = [], now
 
-    def on_set(self, fut):
-        self.busy = False
+    def on_set(self, t0):
+        self.waiting = max(0, self.waiting - 1)
+        self.rtts.append(time.monotonic() - t0)
 
 
 def main(args=None):
